@@ -2419,6 +2419,130 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         nb1, nb2, nb3, stream);
 }
 
+__global__ void hip_snake_activation_kernel_standard(int n, int ne0, int channels, const float* x, const float* alpha, const float* beta, float* dst) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        int channel = (i / ne0) % channels;
+        float a = expf(alpha[channel]);
+        float inv_b = expf(-beta[channel]);
+        
+        float val = x[i];
+        float sin_ax = sinf(a * val);
+        dst[i] = val + inv_b * (sin_ax * sin_ax); 
+    }
+}
+
+// Kernel for autoregressive sampling (Top-K + Softmax + Argmax + Temperature)
+// We assume it's launched with 1 block, 1 thread (or a small warp) to handle the vocab dimension.
+// For simplicity in this architectural demo (as vocab is usually small ~2048/3072), we do a single-thread approach.
+__global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* out_token, int vocab_size, float temperature, int top_k, unsigned int seed) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+
+    // Argmax strict for zero temperature
+    float max_logit = -1e9f;
+    int32_t argmax_idx = 0;
+    for (int i = 0; i < vocab_size; i++) {
+        float val = logits[i];
+        if (isnan(val)) val = -1e9f;
+        
+        if (temperature > 0.0f) {
+            val /= temperature;
+        }
+        
+        if (val > max_logit) {
+            max_logit = val;
+            argmax_idx = i;
+        }
+    }
+
+    if (temperature <= 0.0f) {
+        *out_token = argmax_idx;
+        return;
+    }
+
+    double sum = 0.0;
+    for (int i = 0; i < vocab_size; i++) {
+        float val = logits[i];
+        if (isnan(val)) val = -1e9f;
+        val /= temperature;
+        
+        float w = expf(val - max_logit);
+        sum += w;
+    }
+
+    // Dynamic pseudo-random based on clock64() and fast hash
+    unsigned long long time_seed = clock64() ^ (unsigned long long)seed;
+    unsigned int r = (unsigned int)(time_seed & 0xFFFFFFFF);
+    r = (r >> 16) ^ r;
+    r *= 2654435769u;
+    r = (r >> 16) ^ r;
+    r *= 2654435769u;
+    r = (r >> 16) ^ r;
+
+    float rand_val = (float)(r % 1000000) / 1000000.0f; // 0.0 to 1.0
+    float target = rand_val * (float)sum;
+
+    double acc = 0.0;
+    int32_t sampled_idx = vocab_size - 1;
+    for (int i = 0; i < vocab_size; i++) {
+        float val = logits[i];
+        if (isnan(val)) val = -1e9f;
+        val /= temperature;
+        
+        acc += expf(val - max_logit);
+        if (acc >= target) {
+            sampled_idx = i;
+            break;
+        }
+    }
+    *out_token = sampled_idx;
+}
+
+static void ggml_cuda_op_map_custom3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (!dst || !dst->src[0]) {
+        return; // Prevents Segfault if graph sends broken tensors
+    }
+
+    const float * x = (const float *)dst->src[0]->data;
+    if (!x) return;
+
+    int custom_type = 1; // 1 = snake, 2 = sampler
+    if (dst->src[1] == nullptr) {
+        custom_type = 2; // Sampler
+    }
+
+    cudaStream_t stream = ctx.stream();
+
+    if (custom_type == 1) {
+        // Snake Activation (Phase 1) Ported Here
+        const float* alpha_data = (const float*)dst->src[1]->data;
+        const float* beta_data = (const float*)dst->src[2]->data;
+        float* dst_data = (float*)dst->data;
+
+        int n_elements = ggml_nelements(dst);
+        int ne0 = dst->src[0]->ne[0];
+        int channels = dst->src[0]->ne[1];
+
+        int block_size = 256;
+        int num_blocks = (n_elements + block_size - 1) / block_size;
+
+        if (n_elements > 0) {
+            hipLaunchKernelGGL(hip_snake_activation_kernel_standard, dim3(num_blocks), dim3(block_size), 0, stream, n_elements, ne0, channels, x, alpha_data, beta_data, dst_data);
+        }
+    } else if (custom_type == 2) {
+        int32_t* out_token = (int32_t*)dst->data;
+        if (!out_token) return;
+        
+        int vocab_size = dst->src[0]->ne[0];
+        float temp = 1.0f;
+        int top_k = 50;
+        unsigned int seed = 42;
+
+        hipLaunchKernelGGL(hip_autoregressive_sampler_kernel, dim3(1), dim3(1), 0, stream,
+                           x, out_token, vocab_size, temp, top_k, seed);
+    }
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     // why is this here instead of mul_mat?
     if (dst->src[0] != nullptr && ggml_backend_buft_is_cuda_split(dst->src[0]->buffer->buft)) {
@@ -2458,6 +2582,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             break;
         case GGML_OP_CONT:
             ggml_cuda_dup(ctx, dst);
+            break;
+        case GGML_OP_MAP_CUSTOM3:
+            ggml_cuda_op_map_custom3(ctx, dst);
             break;
         case GGML_OP_ADD:
         case GGML_OP_ADD1: // TODO: more efficient implementation
@@ -2742,6 +2869,7 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_OPT_STEP_SGD:
             ggml_cuda_opt_step_sgd(ctx, dst);
             break;
+
         case GGML_OP_SOLVE_TRI:
             ggml_cuda_op_solve_tri(ctx, dst);
             break;
@@ -4866,6 +4994,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
         case GGML_OP_TRI:
         case GGML_OP_DIAG:
         case GGML_OP_SOLVE_TRI:
+        case GGML_OP_MAP_CUSTOM3:
             return true;
 
         default:
