@@ -117,9 +117,6 @@ void ggml_cuda_op_im2col(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     // Test configuration block sizes
     int64_t IC_KD_KH_KW = IC * KH * KW; // roughly
     int64_t num_blocks = (IC_KD_KH_KW + 256 - 1) / 256;
-    if (num_blocks <= 0 || OW <= 0 || OW > 65535 || N * OH > 65535) {
-        printf("IM2COL SUSPICIOUS GRID: num_blocks=%ld, OW=%ld, N*OH=%ld\n", (long)num_blocks, (long)OW, (long)(N*OH));
-    }
 
     if(dst->type == GGML_TYPE_F16) {
         im2col_cuda_f16(src1_d, (half *) dst_d, IW, IH, OW, OH, KW, KH, IC, N, IC_IH_IW, IH_IW, s0, s1, p0, p1, d0, d1, stream);
