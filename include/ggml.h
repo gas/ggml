@@ -572,6 +572,8 @@ extern "C" {
 
         GGML_OP_GLU,
 
+        GGML_OP_AUTOREGRESSIVE_SAMPLE,
+
         GGML_OP_COUNT,
     };
 
@@ -1034,6 +1036,11 @@ extern "C" {
 
     // argmax along rows
     GGML_API struct ggml_tensor * ggml_argmax(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
+    // autoregressive sampler
+    GGML_API struct ggml_tensor * ggml_autoregressive_sample(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 

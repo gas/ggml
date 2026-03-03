@@ -2435,23 +2435,43 @@ __global__ void hip_snake_activation_kernel_standard(int n, int ne0, int channel
 // Kernel for autoregressive sampling (Top-K + Softmax + Argmax + Temperature)
 // We assume it's launched with 1 block, 1 thread (or a small warp) to handle the vocab dimension.
 // For simplicity in this architectural demo (as vocab is usually small ~2048/3072), we do a single-thread approach.
-__global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* out_token, int vocab_size, float temperature, int top_k, unsigned int seed) {
+__global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* out_token, int vocab_size, float temperature, int top_k, unsigned int seed, int suppress_start, int eos_id) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
 
     // Argmax strict for zero temperature
-    float max_logit = -1e9f;
+    float max_logit = -INFINITY;
     int32_t argmax_idx = 0;
+    
+    // We can cap Top-K size to avoid unbounded local array overhead.
+    const int MAX_K = 256;
+    int k_actual = (top_k > 0 && top_k < MAX_K) ? top_k : (top_k >= MAX_K ? MAX_K : 0);
+    float top_vals[MAX_K];
+    for (int k = 0; k < k_actual; k++) {
+        top_vals[k] = -INFINITY;
+    }
+
     for (int i = 0; i < vocab_size; i++) {
         float val = logits[i];
-        if (isnan(val)) val = -1e9f;
+        if (isnan(val)) val = -INFINITY;
+        if (i >= suppress_start && i != eos_id) val = -INFINITY;
         
         if (temperature > 0.0f) {
             val /= temperature;
         }
         
-        if (val > max_logit) {
+        if (val > max_logit || (i == 0)) { // Ensure at least index 0 is captured if all are -INF
             max_logit = val;
             argmax_idx = i;
+        }
+        
+        // Track Top-K
+        if (k_actual > 0 && val > top_vals[k_actual - 1]) {
+            int pos = k_actual - 1;
+            while (pos > 0 && val > top_vals[pos - 1]) {
+                top_vals[pos] = top_vals[pos - 1];
+                pos--;
+            }
+            top_vals[pos] = val;
         }
     }
 
@@ -2459,12 +2479,20 @@ __global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* 
         *out_token = argmax_idx;
         return;
     }
+    
+    float threshold = (k_actual > 0) ? top_vals[k_actual - 1] : -INFINITY;
 
     double sum = 0.0;
     for (int i = 0; i < vocab_size; i++) {
         float val = logits[i];
-        if (isnan(val)) val = -1e9f;
+        if (isnan(val)) val = -INFINITY;
+        if (i >= suppress_start && i != eos_id) val = -INFINITY;
+        
         val /= temperature;
+        
+        if (k_actual > 0 && val < threshold) {
+            val = -INFINITY;
+        }
         
         float w = expf(val - max_logit);
         sum += w;
@@ -2483,11 +2511,17 @@ __global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* 
     float target = rand_val * (float)sum;
 
     double acc = 0.0;
-    int32_t sampled_idx = vocab_size - 1;
+    int32_t sampled_idx = argmax_idx; // Fallback to argmax validly captured
     for (int i = 0; i < vocab_size; i++) {
         float val = logits[i];
-        if (isnan(val)) val = -1e9f;
+        if (isnan(val)) val = -INFINITY;
+        if (i >= suppress_start && i != eos_id) val = -INFINITY;
+        
         val /= temperature;
+        
+        if (k_actual > 0 && val < threshold) {
+            val = -INFINITY;
+        }
         
         acc += expf(val - max_logit);
         if (acc >= target) {
@@ -2499,47 +2533,79 @@ __global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* 
 }
 
 static void ggml_cuda_op_map_custom3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
-    if (!dst || !dst->src[0]) {
+    if (!dst || !dst->src[0] || !dst->src[1] || !dst->src[2]) {
         return; // Prevents Segfault if graph sends broken tensors
     }
 
     const float * x = (const float *)dst->src[0]->data;
     if (!x) return;
 
-    int custom_type = 1; // 1 = snake, 2 = sampler
-    if (dst->src[1] == nullptr) {
-        custom_type = 2; // Sampler
+    cudaStream_t stream = ctx.stream();
+
+    // Snake Activation (Phase 1) Ported Here
+    const float* alpha_data = (const float*)dst->src[1]->data;
+    const float* beta_data = (const float*)dst->src[2]->data;
+    float* dst_data = (float*)dst->data;
+
+    int n_elements = ggml_nelements(dst);
+    int ne0 = dst->src[0]->ne[0];
+    int channels = dst->src[0]->ne[1];
+
+    int block_size = 256;
+    int num_blocks = (n_elements + block_size - 1) / block_size;
+
+    if (n_elements > 0) {
+        hipLaunchKernelGGL(hip_snake_activation_kernel_standard, dim3(num_blocks), dim3(block_size), 0, stream, n_elements, ne0, channels, x, alpha_data, beta_data, dst_data);
     }
+}
+
+static void ggml_cuda_autoregressive_sample(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    if (!dst || !dst->src[0]) return;
+    
+    int vocab_size = dst->src[0]->ne[0];
+    int seq_len = dst->src[0]->ne[1];
+    int batch_size = dst->src[0]->ne[2];
+    size_t stride_seq_bytes = dst->src[0]->nb[1];
+    size_t stride_batch_bytes = dst->src[0]->nb[2];
+
+    if (ggml_n_dims(dst->src[0]) <= 2) {
+        seq_len = dst->src[0]->ne[1];
+        batch_size = 1;
+        stride_seq_bytes = dst->src[0]->nb[1];
+        stride_batch_bytes = 0;
+    }
+
+    const char * x_base = (const char *)dst->src[0]->data;
+    if (!x_base) return;
+
+    int32_t * out_tokens = (int32_t *)dst->data;
+    if (!out_tokens) return;
+
+    int32_t top_k;
+    unsigned int seed;
+    int32_t suppress_start;
+    int32_t eos_id;
+
+    float temp;
+    memcpy(&temp, &dst->op_params[0], sizeof(float));
+    memcpy(&top_k, &dst->op_params[1], sizeof(int32_t));
+    memcpy(&seed, &dst->op_params[2], sizeof(unsigned int));
+    memcpy(&suppress_start, &dst->op_params[3], sizeof(int32_t));
+    memcpy(&eos_id, &dst->op_params[4], sizeof(int32_t));
+
+    const int block_size = 256;
+    const int grid_size = (vocab_size + block_size - 1) / block_size;
 
     cudaStream_t stream = ctx.stream();
 
-    if (custom_type == 1) {
-        // Snake Activation (Phase 1) Ported Here
-        const float* alpha_data = (const float*)dst->src[1]->data;
-        const float* beta_data = (const float*)dst->src[2]->data;
-        float* dst_data = (float*)dst->data;
+    // Loop over the batch to queue kernels dynamically
+    for (int b = 0; b < batch_size; ++b) {
+        const float * logits_last_token = (const float *)(x_base + b * stride_batch_bytes + (seq_len - 1) * stride_seq_bytes);
+        int32_t * out_batch = out_tokens + b;
+        unsigned int batch_seed = seed + b; // Evita clones exactos si temperature > 0
 
-        int n_elements = ggml_nelements(dst);
-        int ne0 = dst->src[0]->ne[0];
-        int channels = dst->src[0]->ne[1];
-
-        int block_size = 256;
-        int num_blocks = (n_elements + block_size - 1) / block_size;
-
-        if (n_elements > 0) {
-            hipLaunchKernelGGL(hip_snake_activation_kernel_standard, dim3(num_blocks), dim3(block_size), 0, stream, n_elements, ne0, channels, x, alpha_data, beta_data, dst_data);
-        }
-    } else if (custom_type == 2) {
-        int32_t* out_token = (int32_t*)dst->data;
-        if (!out_token) return;
-        
-        int vocab_size = dst->src[0]->ne[0];
-        float temp = 1.0f;
-        int top_k = 50;
-        unsigned int seed = 42;
-
-        hipLaunchKernelGGL(hip_autoregressive_sampler_kernel, dim3(1), dim3(1), 0, stream,
-                           x, out_token, vocab_size, temp, top_k, seed);
+        hipLaunchKernelGGL(hip_autoregressive_sampler_kernel, dim3(1), dim3(block_size), 0, stream,
+                           logits_last_token, out_batch, vocab_size, temp, top_k, batch_seed, suppress_start, eos_id);
     }
 }
 
@@ -2552,6 +2618,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
+            break;
+        case GGML_OP_AUTOREGRESSIVE_SAMPLE:
+            ggml_cuda_autoregressive_sample(ctx, dst);
             break;
         case GGML_OP_COUNT_EQUAL:
             ggml_cuda_count_equal(ctx, dst);
@@ -4859,6 +4928,7 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 return src0_type != GGML_TYPE_I32 && src0_type != GGML_TYPE_I16;
             } break;
         case GGML_OP_ARGMAX:
+        case GGML_OP_AUTOREGRESSIVE_SAMPLE:
         case GGML_OP_COUNT_EQUAL:
             {
                 return true;
