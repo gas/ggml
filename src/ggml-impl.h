@@ -28,6 +28,13 @@
 extern "C" {
 #endif
 
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#endif
+
 void ggml_print_backtrace(void);
 
 #ifndef MIN
@@ -675,6 +682,10 @@ static inline bool ggml_can_fuse_subgraph(const struct ggml_cgraph * cgraph,
 
     return ggml_can_fuse_subgraph_ext(cgraph, idxs, count, ops, outputs, num_outputs);
 }
+
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 #ifdef __cplusplus
 }

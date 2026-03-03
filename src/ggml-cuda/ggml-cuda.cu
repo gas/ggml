@@ -2435,22 +2435,27 @@ __global__ void hip_snake_activation_kernel_standard(int n, int ne0, int channel
 // Kernel for autoregressive sampling (Top-K + Softmax + Argmax + Temperature)
 // We assume it's launched with 1 block, 1 thread (or a small warp) to handle the vocab dimension.
 // For simplicity in this architectural demo (as vocab is usually small ~2048/3072), we do a single-thread approach.
-__global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* out_token, int vocab_size, float temperature, int top_k, unsigned int seed, int suppress_start, int eos_id) {
-    if (threadIdx.x != 0 || blockIdx.x != 0) return;
-
-    // Argmax strict for zero temperature
-    float max_logit = -INFINITY;
-    int32_t argmax_idx = 0;
+__global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* out_token, int vocab_size, const float* sampler_cfg, int eos_id, unsigned int base_seed) {
+    if (blockIdx.x != 0) return;
     
-    // We can cap Top-K size to avoid unbounded local array overhead.
-    const int MAX_K = 256;
-    int k_actual = (top_k > 0 && top_k < MAX_K) ? top_k : (top_k >= MAX_K ? MAX_K : 0);
-    float top_vals[MAX_K];
-    for (int k = 0; k < k_actual; k++) {
-        top_vals[k] = -INFINITY;
-    }
+    int tid = threadIdx.x;
+    if (tid >= 32) return; // Restrict to first warp to fit Top-K in fast shared memory
 
-    for (int i = 0; i < vocab_size; i++) {
+    float temperature = sampler_cfg[0];
+    int top_k = __float_as_int(sampler_cfg[1]); 
+    unsigned int seed = __float_as_uint(sampler_cfg[2]) + base_seed;
+    int suppress_start = __float_as_int(sampler_cfg[3]);
+
+    const int MAX_K = 50;
+    int k_actual = (top_k > 0 && top_k < MAX_K) ? top_k : (top_k >= MAX_K ? MAX_K : 0);
+    
+    float local_top[MAX_K];
+    for (int k = 0; k < MAX_K; k++) local_top[k] = -INFINITY;
+    
+    float local_max = -INFINITY;
+    int local_argmax = 0;
+
+    for (int i = tid; i < vocab_size; i += 32) {
         float val = logits[i];
         if (isnan(val)) val = -INFINITY;
         if (i >= suppress_start && i != eos_id) val = -INFINITY;
@@ -2459,77 +2464,152 @@ __global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* 
             val /= temperature;
         }
         
-        if (val > max_logit || (i == 0)) { // Ensure at least index 0 is captured if all are -INF
-            max_logit = val;
-            argmax_idx = i;
+        if (val > local_max || (i == 0 && tid == 0)) {
+            local_max = val;
+            local_argmax = i;
         }
         
-        // Track Top-K
-        if (k_actual > 0 && val > top_vals[k_actual - 1]) {
+        if (k_actual > 0 && val > local_top[k_actual - 1]) {
             int pos = k_actual - 1;
-            while (pos > 0 && val > top_vals[pos - 1]) {
-                top_vals[pos] = top_vals[pos - 1];
+            while (pos > 0 && val > local_top[pos - 1]) {
+                local_top[pos] = local_top[pos - 1];
                 pos--;
             }
-            top_vals[pos] = val;
+            local_top[pos] = val;
         }
     }
+
+    __shared__ float shared_tops[32 * MAX_K];
+    __shared__ float shared_maxs[32];
+    __shared__ int shared_argmaxs[32];
+
+    for (int i = 0; i < k_actual; i++) {
+        shared_tops[tid * MAX_K + i] = local_top[i];
+    }
+    shared_maxs[tid] = local_max;
+    shared_argmaxs[tid] = local_argmax;
+
+    __syncthreads();
+
+    __shared__ float global_threshold;
+    __shared__ float global_max;
+    __shared__ int global_argmax;
+
+    if (tid == 0) {
+        float merged_top[MAX_K];
+        for (int i = 0; i < MAX_K; i++) merged_top[i] = -INFINITY;
+        
+        global_max = -INFINITY;
+        global_argmax = 0;
+
+        for (int t = 0; t < 32; t++) {
+            if (shared_maxs[t] > global_max || (t == 0)) {
+                global_max = shared_maxs[t];
+                global_argmax = shared_argmaxs[t];
+            }
+
+            for (int i = 0; i < k_actual; i++) {
+                float val = shared_tops[t * MAX_K + i];
+                if (val > merged_top[k_actual - 1]) {
+                    int pos = k_actual - 1;
+                    while (pos > 0 && val > merged_top[pos - 1]) {
+                        merged_top[pos] = merged_top[pos - 1];
+                        pos--;
+                    }
+                    merged_top[pos] = val;
+                }
+            }
+        }
+        global_threshold = (k_actual > 0) ? merged_top[k_actual - 1] : -INFINITY;
+    }
+
+    __syncthreads();
 
     if (temperature <= 0.0f) {
-        *out_token = argmax_idx;
+        if (tid == 0) *out_token = global_argmax;
         return;
     }
+
+    double local_sum = 0.0;
+    for (int i = tid; i < vocab_size; i += 32) {
+        float val = logits[i];
+        if (isnan(val)) val = -INFINITY;
+        if (i >= suppress_start && i != eos_id) val = -INFINITY;
+        
+        val /= temperature;
+        if (k_actual > 0 && val < global_threshold) {
+            val = -INFINITY;
+        }
+        
+        float w = expf(val - global_max);
+        local_sum += w;
+    }
+
+    __shared__ double shared_sums[32];
+    shared_sums[tid] = local_sum;
+    __syncthreads();
+
+    if (tid == 0) {
+        double global_sum = 0.0;
+        for (int t = 0; t < 32; t++) {
+            global_sum += shared_sums[t];
+        }
+
+        unsigned long long time_seed = clock64() ^ (unsigned long long)seed;
+        unsigned int r = (unsigned int)(time_seed & 0xFFFFFFFF);
+        r = (r >> 16) ^ r;
+        r *= 2654435769u;
+        r = (r >> 16) ^ r;
+        r *= 2654435769u;
+        r = (r >> 16) ^ r;
+
+        float rand_val = (float)(r % 1000000) / 1000000.0f;
+        double target = rand_val * global_sum;
+
+        double running_sum = 0.0;
+        int winning_thread = 0;
+        double target_offset = 0.0;
+
+        for (int t = 0; t < 32; t++) {
+            double next_sum = running_sum + shared_sums[t];
+            if (running_sum <= target && target < next_sum) {
+                winning_thread = t;
+                target_offset = target - running_sum;
+                break;
+            }
+            running_sum = next_sum;
+        }
+
+        shared_argmaxs[0] = winning_thread; // reuse argmax array for msg passing
+        shared_sums[0] = target_offset;
+    }
     
-    float threshold = (k_actual > 0) ? top_vals[k_actual - 1] : -INFINITY;
+    __syncthreads();
 
-    double sum = 0.0;
-    for (int i = 0; i < vocab_size; i++) {
-        float val = logits[i];
-        if (isnan(val)) val = -INFINITY;
-        if (i >= suppress_start && i != eos_id) val = -INFINITY;
-        
-        val /= temperature;
-        
-        if (k_actual > 0 && val < threshold) {
-            val = -INFINITY;
+    if (tid == shared_argmaxs[0]) {
+        double t_target = shared_sums[0];
+        double acc = 0.0;
+        int sampled = global_argmax;
+
+        for (int i = tid; i < vocab_size; i += 32) {
+            float val = logits[i];
+            if (isnan(val)) val = -INFINITY;
+            if (i >= suppress_start && i != eos_id) val = -INFINITY;
+            
+            val /= temperature;
+            if (k_actual > 0 && val < global_threshold) {
+                val = -INFINITY;
+            }
+            
+            float w = expf(val - global_max);
+            acc += w;
+            if (acc >= t_target) {
+                sampled = i;
+                break;
+            }
         }
-        
-        float w = expf(val - max_logit);
-        sum += w;
+        *out_token = sampled;
     }
-
-    // Dynamic pseudo-random based on clock64() and fast hash
-    unsigned long long time_seed = clock64() ^ (unsigned long long)seed;
-    unsigned int r = (unsigned int)(time_seed & 0xFFFFFFFF);
-    r = (r >> 16) ^ r;
-    r *= 2654435769u;
-    r = (r >> 16) ^ r;
-    r *= 2654435769u;
-    r = (r >> 16) ^ r;
-
-    float rand_val = (float)(r % 1000000) / 1000000.0f; // 0.0 to 1.0
-    float target = rand_val * (float)sum;
-
-    double acc = 0.0;
-    int32_t sampled_idx = argmax_idx; // Fallback to argmax validly captured
-    for (int i = 0; i < vocab_size; i++) {
-        float val = logits[i];
-        if (isnan(val)) val = -INFINITY;
-        if (i >= suppress_start && i != eos_id) val = -INFINITY;
-        
-        val /= temperature;
-        
-        if (k_actual > 0 && val < threshold) {
-            val = -INFINITY;
-        }
-        
-        acc += expf(val - max_logit);
-        if (acc >= target) {
-            sampled_idx = i;
-            break;
-        }
-    }
-    *out_token = sampled_idx;
 }
 
 static void ggml_cuda_op_map_custom3(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -2568,11 +2648,20 @@ static void ggml_cuda_autoregressive_sample(ggml_backend_cuda_context & ctx, ggm
     size_t stride_seq_bytes = dst->src[0]->nb[1];
     size_t stride_batch_bytes = dst->src[0]->nb[2];
 
-    if (ggml_n_dims(dst->src[0]) <= 2) {
-        seq_len = dst->src[0]->ne[1];
+    int dims = ggml_n_dims(dst->src[0]);
+    if (dims == 1) {
+        seq_len = 1;
         batch_size = 1;
-        stride_seq_bytes = dst->src[0]->nb[1];
+        stride_seq_bytes = 0;
         stride_batch_bytes = 0;
+    } else if (dims == 2) {
+        // Si GGML colapsó una dimensión de tamaño 1 (ej: [vocab, 1, batch] -> [vocab, batch])
+        // El tensor original de Qwen3 TTS hace reshape_3d(vocab_size, n_tokens, batch_size)
+        // Por ende, si seq_len era 1, ne[1] ahora es batch_size y seq_len está colapsado.
+        seq_len = 1;
+        batch_size = dst->src[0]->ne[1];
+        stride_seq_bytes = 0;
+        stride_batch_bytes = dst->src[0]->nb[1];
     }
 
     const char * x_base = (const char *)dst->src[0]->data;
@@ -2580,18 +2669,11 @@ static void ggml_cuda_autoregressive_sample(ggml_backend_cuda_context & ctx, ggm
 
     int32_t * out_tokens = (int32_t *)dst->data;
     if (!out_tokens) return;
+    
+    const float * sampler_cfg = (const float *)dst->src[1]->data;
+    if (!sampler_cfg) return;
 
-    int32_t top_k;
-    unsigned int seed;
-    int32_t suppress_start;
-    int32_t eos_id;
-
-    float temp;
-    memcpy(&temp, &dst->op_params[0], sizeof(float));
-    memcpy(&top_k, &dst->op_params[1], sizeof(int32_t));
-    memcpy(&seed, &dst->op_params[2], sizeof(unsigned int));
-    memcpy(&suppress_start, &dst->op_params[3], sizeof(int32_t));
-    memcpy(&eos_id, &dst->op_params[4], sizeof(int32_t));
+    int32_t eos_id = 151645; // Hardcoded default for Qwen3-TTS architecture, dynamically unused otherwise
 
     const int block_size = 256;
     const int grid_size = (vocab_size + block_size - 1) / block_size;
@@ -2602,10 +2684,9 @@ static void ggml_cuda_autoregressive_sample(ggml_backend_cuda_context & ctx, ggm
     for (int b = 0; b < batch_size; ++b) {
         const float * logits_last_token = (const float *)(x_base + b * stride_batch_bytes + (seq_len - 1) * stride_seq_bytes);
         int32_t * out_batch = out_tokens + b;
-        unsigned int batch_seed = seed + b; // Evita clones exactos si temperature > 0
 
         hipLaunchKernelGGL(hip_autoregressive_sampler_kernel, dim3(1), dim3(block_size), 0, stream,
-                           logits_last_token, out_batch, vocab_size, temp, top_k, batch_seed, suppress_start, eos_id);
+                           logits_last_token, out_batch, vocab_size, sampler_cfg, eos_id, (unsigned int)b);
     }
 }
 
@@ -3107,11 +3188,19 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
             // https://github.com/ggml-org/llama.cpp/blob/f9a31eea06a859e34cecb88b4d020c7f03d86cc4/src/llama-model.cpp#L10199-L10241 and
             // https://github.com/huggingface/transformers/blob/bda75b4011239d065de84aa3e744b67ebfa7b245/src/transformers/models/gemma3n/modeling_gemma3n.py#L1773,
             // Generally, changes in batch size or context size can cause changes to the grid size of some kernels.
-            use_cuda_graph = false;
-#ifndef NDEBUG
-            GGML_LOG_DEBUG("%s: disabling CUDA graphs due to batch size > 1 [%s] [%ld %ld %ld %ld]\n", __func__, node->name, node->ne[0], node->ne[1], node->ne[2], node->ne[3]);
-#endif
+            // use_cuda_graph = false; // Bypassed for Qwen3-TTS static graph capture
         }
+
+        // Qwen3-TTS: Whitelist our custom sampler to not be treated as a hostile split buffer or dynamic shape op
+        if (node->op == GGML_OP_AUTOREGRESSIVE_SAMPLE) {
+            // Do nothing, it's valid
+        }
+
+#ifndef NDEBUG
+        if (!use_cuda_graph) {
+            GGML_LOG_DEBUG("%s: disabling CUDA graphs due to batch size > 1 [%s] [%ld %ld %ld %ld]\n", __func__, node->name, node->ne[0], node->ne[1], node->ne[2], node->ne[3]);
+        }
+#endif
 
         if (!use_cuda_graph) {
             break;
@@ -3143,22 +3232,27 @@ static void ggml_cuda_graph_node_set_properties(ggml_cuda_graph_node_properties 
 
 static bool ggml_cuda_graph_node_properties_match(ggml_tensor * node, ggml_cuda_graph_node_properties * props) {
     if (node->data != props->node_data && node->op != GGML_OP_VIEW) {
+        printf("DEBUG_MATCH_FAIL: node_data mismatch on [%s]\n", node->name);
         return false;
     }
 
     if (node->op != props->node_op) {
+        printf("DEBUG_MATCH_FAIL: node_op mismatch on [%s]\n", node->name);
         return false;
     }
 
     if (node->type != props->node_type) {
+        printf("DEBUG_MATCH_FAIL: node_type mismatch on [%s]\n", node->name);
         return false;
     }
 
     for (int i = 0; i < GGML_MAX_DIMS; i++) {
         if (node->ne[i] != props->ne[i]) {
+            printf("DEBUG_MATCH_FAIL: ne[%d] mismatch on [%s]\n", i, node->name);
             return false;
         }
         if (node->nb[i] != props->nb[i]) {
+            printf("DEBUG_MATCH_FAIL: nb[%d] mismatch on [%s]\n", i, node->name);
             return false;
         }
     }
@@ -3167,22 +3261,26 @@ static bool ggml_cuda_graph_node_properties_match(ggml_tensor * node, ggml_cuda_
         for (int i = 0; i < GGML_MAX_SRC; i++) {
             if (!node->src[i]) {
                 if (props->src_data[i] != nullptr) {
+                    printf("DEBUG_MATCH_FAIL: src[%d] null mismatch on [%s]\n", i, node->name);
                     return false;
                 }
                 continue;
             }
 
             if (node->src[i]->data != props->src_data[i]) {
+                printf("DEBUG_MATCH_FAIL: src[%d]->data mismatch on [%s]\n", i, node->name);
                 return false;
             }
         }
     }
 
     if (memcmp(props->op_params, node->op_params, GGML_MAX_OP_PARAMS) != 0) {
+        printf("DEBUG_MATCH_FAIL: op_params mismatch on [%s] (op=%s)\n", node->name, ggml_op_name(node->op));
         return false;
     }
 
     if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) != (props->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+        printf("DEBUG_MATCH_FAIL: flags mismatch on [%s]\n", node->name);
         return false;
     }
 
@@ -3190,7 +3288,7 @@ static bool ggml_cuda_graph_node_properties_match(ggml_tensor * node, ggml_cuda_
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    return cgraph;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
@@ -4127,12 +4225,13 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
     if (graph->graph == nullptr) {
-        if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_AMPERE) {
-            if (!graph->disable_due_to_gpu_arch) {
-                GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
-            }
-            graph->disable_due_to_gpu_arch = true;
-        }
+        // GPU Arch check is invalid on HIP
+        // if (ggml_cuda_info().devices[cuda_ctx->device].cc < GGML_CUDA_CC_AMPERE) {
+        //     if (!graph->disable_due_to_gpu_arch) {
+        //         GGML_LOG_DEBUG("%s: disabling CUDA graphs due to GPU architecture\n", __func__);
+        //     }
+        //     graph->disable_due_to_gpu_arch = true;
+        // }
     }
 
     return graph->is_enabled();

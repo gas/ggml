@@ -885,6 +885,14 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b);
 
+    GGML_API struct ggml_tensor * ggml_autoregressive_sample(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * sampler_params);
+    //
+    // operations for logical dimensions
+    //
+
     GGML_API struct ggml_tensor * ggml_add_cast(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,
@@ -1042,7 +1050,8 @@ extern "C" {
     // autoregressive sampler
     GGML_API struct ggml_tensor * ggml_autoregressive_sample(
             struct ggml_context * ctx,
-            struct ggml_tensor  * a);
+            struct ggml_tensor  * a,
+            struct ggml_tensor  * sampler_params);
 
     // count number of equal elements in a and b
     GGML_API struct ggml_tensor * ggml_count_equal(

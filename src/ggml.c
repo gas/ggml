@@ -1155,7 +1155,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sgd(x)",
 
     "glu(x)",
-    "autoregressive_sample(x)",
+    "autoregressive_sample(x, params)",
 };
 
 static_assert(GGML_OP_COUNT == 96, "GGML_OP_COUNT != 96");
@@ -2451,20 +2451,22 @@ struct ggml_tensor * ggml_argmax(
 
 struct ggml_tensor * ggml_autoregressive_sample(
         struct ggml_context * ctx,
-        struct ggml_tensor  * a) {
+        struct ggml_tensor  * a,
+        struct ggml_tensor  * sampler_params) {
     GGML_ASSERT(a->type == GGML_TYPE_F32);
     
     // a is logits: [vocab_size, seq_len, batch_size]
     // output is tokens: [batch_size]
     int batch_size = a->ne[2];
     if (ggml_n_dims(a) <= 2) {
-        batch_size = 1;
+        batch_size = a->ne[1];
     }
     
     struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 1, 1, batch_size);
 
     result->op     = GGML_OP_AUTOREGRESSIVE_SAMPLE;
     result->src[0] = a;
+    result->src[1] = sampler_params;
 
     return result;
 }

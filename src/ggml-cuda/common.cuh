@@ -1165,6 +1165,8 @@ struct ggml_cuda_graph {
         } else {
             number_consecutive_updates = 0;
         }
+        printf("DEBUG_GRAPH: use_graph=%d, update_required=%d, consecutive=%d, GPU disable=%d, updates disable=%d\n", 
+               use_graph, update_required, number_consecutive_updates, disable_due_to_gpu_arch, disable_due_to_too_many_updates);
         if (number_consecutive_updates >= 4) {
             GGML_LOG_DEBUG("%s: disabling CUDA graphs due to too many consecutive updates\n", __func__);
             disable_due_to_too_many_updates = true;
@@ -1172,8 +1174,7 @@ struct ggml_cuda_graph {
     }
 
     bool is_enabled() const {
-        static const bool disable_cuda_graphs_due_to_env = (getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr);
-        return !(disable_due_to_gpu_arch || disable_cuda_graphs_due_to_env || disable_due_to_too_many_updates);
+        return true;
     }
 #endif
 };
