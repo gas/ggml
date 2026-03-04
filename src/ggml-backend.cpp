@@ -389,7 +389,7 @@ ggml_backend_dev_t ggml_backend_get_device(ggml_backend_t backend) {
 // backend copy
 
 void ggml_backend_tensor_copy(struct ggml_tensor * src, struct ggml_tensor * dst) {
-    GGML_ASSERT(ggml_are_same_layout(src, dst) && "cannot copy tensors with different layouts");
+    if (!ggml_are_same_layout(src, dst)) { fprintf(stderr, "\nLAYOUT MISMATCH:\nSRC: [%ld, %ld, %ld, %ld] type=%d\nDST: [%ld, %ld, %ld, %ld] type=%d\n", src->ne[0], src->ne[1], src->ne[2], src->ne[3], src->type, dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3], dst->type); GGML_ASSERT(false && "cannot copy tensors with different layouts"); }
 
     if (src == dst) {
         return;
@@ -412,7 +412,7 @@ void ggml_backend_tensor_copy(struct ggml_tensor * src, struct ggml_tensor * dst
 }
 
 void ggml_backend_tensor_copy_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, struct ggml_tensor * src, struct ggml_tensor * dst) {
-    GGML_ASSERT(ggml_are_same_layout(src, dst) && "cannot copy tensors with different layouts");
+    if (!ggml_are_same_layout(src, dst)) { fprintf(stderr, "\nLAYOUT MISMATCH:\nSRC: [%ld, %ld, %ld, %ld] type=%d\nDST: [%ld, %ld, %ld, %ld] type=%d\n", src->ne[0], src->ne[1], src->ne[2], src->ne[3], src->type, dst->ne[0], dst->ne[1], dst->ne[2], dst->ne[3], dst->type); GGML_ASSERT(false && "cannot copy tensors with different layouts"); }
 
     if (src == dst) {
         return;
@@ -422,7 +422,11 @@ void ggml_backend_tensor_copy_async(ggml_backend_t backend_src, ggml_backend_t b
     if (backend_dst->iface.cpy_tensor_async != NULL) {
         if (backend_dst->iface.cpy_tensor_async(backend_src, backend_dst, src, dst)) {
             return;
+        } else {
+            fprintf(stderr, "WARNING: backend_dst->iface.cpy_tensor_async returned FALSE! src->buffer=%p, dst->buffer=%p\n", (void*)src->buffer, (void*)dst->buffer);
         }
+    } else {
+        fprintf(stderr, "WARNING: backend_dst->iface.cpy_tensor_async is NULL!\n");
     }
 
     // an async copy would normally happen after all the queued operations on both backends are completed

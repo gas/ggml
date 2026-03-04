@@ -2462,7 +2462,7 @@ struct ggml_tensor * ggml_autoregressive_sample(
         batch_size = a->ne[1];
     }
     
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_I32, 1, 1, batch_size);
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, batch_size);
 
     result->op     = GGML_OP_AUTOREGRESSIVE_SAMPLE;
     result->src[0] = a;
