@@ -2645,23 +2645,25 @@ static void ggml_cuda_autoregressive_sample(ggml_backend_cuda_context & ctx, ggm
     int vocab_size = dst->src[0]->ne[0];
     int seq_len = dst->src[0]->ne[1];
     int batch_size = dst->src[0]->ne[2];
-    size_t stride_seq_bytes = dst->src[0]->nb[1];
-    size_t stride_batch_bytes = dst->src[0]->nb[2];
-
     int dims = ggml_n_dims(dst->src[0]);
+    size_t stride_seq_bytes = 0;
+    size_t stride_batch_bytes = 0;
     if (dims == 1) {
         seq_len = 1;
         batch_size = 1;
         stride_seq_bytes = 0;
         stride_batch_bytes = 0;
     } else if (dims == 2) {
-        // Si GGML colapsó una dimensión de tamaño 1 (ej: [vocab, 1, batch] -> [vocab, batch])
-        // El tensor original de Qwen3 TTS hace reshape_3d(vocab_size, n_tokens, batch_size)
-        // Por ende, si seq_len era 1, ne[1] ahora es batch_size y seq_len está colapsado.
         seq_len = 1;
         batch_size = dst->src[0]->ne[1];
         stride_seq_bytes = 0;
         stride_batch_bytes = dst->src[0]->nb[1];
+    } else if (dims == 3) {
+        vocab_size = dst->src[0]->ne[0];
+        seq_len = dst->src[0]->ne[1];
+        batch_size = dst->src[0]->ne[2];
+        stride_seq_bytes = dst->src[0]->nb[1];
+        stride_batch_bytes = dst->src[0]->nb[2];
     }
 
     const char * x_base = (const char *)dst->src[0]->data;
