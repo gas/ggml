@@ -2477,7 +2477,7 @@ __global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* 
     
     // --- Step 1: Find Local Max and Local Argmax via Coalesced Strided Loading ---
     float local_max = -INFINITY;
-    int local_argmax = 0;
+    int local_argmax = 0; // Fallback to 0 if all masked
 
     for (int i = tid; i < vocab_size; i += num_threads) {
         float val = logits[i];
@@ -2488,6 +2488,7 @@ __global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* 
             val /= temperature;
         }
         
+        // Initialize valid target only on unmasked domain
         if (val > local_max || (i == 0 && tid == 0)) {
             local_max = val;
             local_argmax = i;
@@ -2543,9 +2544,12 @@ __global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* 
     float local_sum = 0.0f;
     float max_val = global_max;
     
-    // Simple top-K thresholding approximation for standard models: 
-    // Since fully distributed Top-K is O(K) stateful memory padding, we approximate threshold bounds
-    // For pure multinomial sampling, we just apply standard exponential weights normalized.
+    // Heuristic Soft-TopK / Tail Pruning:
+    // To prevent the "Long Tail" of noise logits (e.g. "tss", "fss") from accumulating probability mass 
+    // during high-entropy generation periods (like ellipsis "..."), we prune logits far below the maximum.
+    // A logit difference of -10.0 in log-space means probability is ~0.000045x of the peak.
+    const float PRUNE_THRESHOLD = -10.0f; 
+
     for (int i = tid; i < vocab_size; i += num_threads) {
         float val = logits[i];
         if (isnan(val)) val = -INFINITY;
@@ -2553,8 +2557,15 @@ __global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* 
         
         val /= temperature;
         
+        float diff = val - max_val;
+        // Prune the extreme long-tail of acoustic noise
+        if (diff < PRUNE_THRESHOLD) {
+            val = -INFINITY; 
+            diff = -INFINITY;
+        }
+
         // Accumulate exponential (Softmax un-normalized weight)
-        float w = expf(val - max_val);
+        float w = (val == -INFINITY) ? 0.0f : expf(diff);
         local_sum += w;
     }
 
@@ -2575,9 +2586,12 @@ __global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* 
             block_sum += shared_sums[i];
         }
 
-        // Generate Pseudo-Random using seed
-        unsigned long long time_seed = clock64() ^ (unsigned long long)seed;
-        unsigned int r = (unsigned int)(time_seed & 0xFFFFFFFF);
+        // Generate Pseudo-Random using seed and temporal noise
+        // Mix standard seed with block identifiers to avoid duplicate sequences overlapping simultaneously 
+        // across highly parallel batch executions reading similar L1 tick counts.
+        unsigned long long time_noise = clock64();
+        unsigned long long combined_seed = (unsigned long long)seed ^ time_noise ^ (blockIdx.y * 10243) ^ (blockIdx.z * 17);
+        unsigned int r = (unsigned int)(combined_seed & 0xFFFFFFFF);
         r = (r >> 16) ^ r;
         r *= 2654435769u;
         r = (r >> 16) ^ r;
@@ -2604,6 +2618,7 @@ __global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* 
         float acc = 0.0f;
         int sampled = global_argmax;
         float max_v = global_max;
+        const float PRUNE_THRESHOLD = -10.0f; 
 
         for (int i = 0; i < vocab_size; i++) {
             float val = logits[i];
@@ -2611,10 +2626,16 @@ __global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* 
             if (i >= suppress_start && i != eos_id) val = -INFINITY;
             
             val /= temperature;
+            float diff = val - max_v;
             
-            float w = expf(val - max_v);
+            if (diff < PRUNE_THRESHOLD) {
+                val = -INFINITY;
+                diff = -INFINITY;
+            }
+            
+            float w = (val == -INFINITY) ? 0.0f : expf(diff);
             acc += w;
-            if (acc >= target) {
+            if (acc >= target && val != -INFINITY) { // Ensure we don't sample pruned tokens if floating point drift occurs
                 sampled = i;
                 break;
             }
