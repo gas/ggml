@@ -2458,10 +2458,7 @@ struct ggml_tensor * ggml_autoregressive_sample(
     // a is logits: [vocab_size, seq_len, batch_size]
     // output is tokens: [batch_size]
     int batch_size = a->ne[2];
-    if (ggml_n_dims(a) <= 2) {
-        batch_size = a->ne[1];
-    }
-    
+
     struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, batch_size);
 
     result->op     = GGML_OP_AUTOREGRESSIVE_SAMPLE;

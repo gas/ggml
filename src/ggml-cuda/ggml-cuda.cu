@@ -2533,10 +2533,6 @@ __global__ void hip_autoregressive_sampler_kernel(const float* logits, int32_t* 
         if (tid == 0) {
             *out_token = global_argmax;
         }
-        // Do not `return` here, otherwise other threads will diverge and fail subsequent __syncthreads 
-        // if we ever added them. For this specific kernel, we can just return since there are no more syncs
-        // below for Threads 1-255 if temp <= 0? Actually, if Thread 0 returns, and others proceed, 
-        // they will hit __syncthreads on line 2561 and freeze.
         return;
     }
 
@@ -2677,26 +2673,10 @@ static void ggml_cuda_autoregressive_sample(ggml_backend_cuda_context & ctx, ggm
     int vocab_size = dst->src[0]->ne[0];
     int seq_len = dst->src[0]->ne[1];
     int batch_size = dst->src[0]->ne[2];
-    int dims = ggml_n_dims(dst->src[0]);
-    size_t stride_seq_bytes = 0;
-    size_t stride_batch_bytes = 0;
-    if (dims == 1) {
-        seq_len = 1;
-        batch_size = 1;
-        stride_seq_bytes = 0;
-        stride_batch_bytes = 0;
-    } else if (dims == 2) {
-        seq_len = 1;
-        batch_size = dst->src[0]->ne[1];
-        stride_seq_bytes = 0;
-        stride_batch_bytes = dst->src[0]->nb[1];
-    } else if (dims == 3) {
-        vocab_size = dst->src[0]->ne[0];
-        seq_len = dst->src[0]->ne[1];
-        batch_size = dst->src[0]->ne[2];
-        stride_seq_bytes = dst->src[0]->nb[1];
-        stride_batch_bytes = dst->src[0]->nb[2];
-    }
+    
+    size_t stride_seq_bytes = dst->src[0]->nb[1];
+    size_t stride_batch_bytes = dst->src[0]->nb[2];
+
 
     const char * x_base = (const char *)dst->src[0]->data;
     if (!x_base) return;
